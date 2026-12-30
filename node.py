@@ -1,13 +1,104 @@
-"""One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
+import http.client
 import json
 import os
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote, urlsplit
 
-NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
-PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+NODE_ID = os.environ["NODE_ID"]
+PEERS = {p.split(":")[0]: p for p in os.environ["PEERS"].split(",")}
+TIMEOUT = 1
+RETRY_PAUSE = 0.2
+BATCH = 200
 
+lock = threading.Lock()
+
+
+#channels between nodes
+
+outbox = {p: [] for p in PEERS}
+wake = {p: threading.Condition(lock) for p in PEERS}
+next_seq = {p: 1 for p in PEERS}
+last_seq = {p: 0 for p in PEERS}
+
+
+def broadcast(message):
+    for peer in PEERS:
+        send(peer, message)
+
+
+def send(peer, message):
+    outbox[peer].append({**message, "seq": next_seq[peer]})
+    next_seq[peer] += 1
+    wake[peer].notify()
+
+
+def sender(peer):
+    while True:
+        with lock:
+            while not outbox[peer]:
+                wake[peer].wait()
+            batch = outbox[peer][:BATCH]
+        if post(PEERS[peer], {"from": NODE_ID, "messages": batch}):
+            with lock:
+                del outbox[peer][:len(batch)]
+        else:
+            time.sleep(RETRY_PAUSE)
+
+
+def post(address, body):
+    connection = http.client.HTTPConnection(address, timeout=TIMEOUT)
+    try:
+        connection.request("POST", "/internal", json.dumps(body), {"Content-Type": "application/json"})
+        return connection.getresponse().status == 200
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+def receive(peer, messages):
+    handlers = {"chat": on_chat}
+    with lock:
+        for m in messages:
+            if m["seq"] == last_seq[peer] + 1:
+                last_seq[peer] = m["seq"]
+                handlers[m["type"]](peer, m)
+
+
+#part 1: chat
+
+log = []
+lamport = 0
+
+
+def say(text):
+    global lamport
+    with lock:
+        lamport += 1
+        message = {"text": text, "from": NODE_ID, "lamport": lamport}
+        log.append(message)
+        broadcast({"type": "chat", "message": message})
+        return message
+
+
+def on_chat(peer, m):
+    deliver(m["message"])
+
+
+def deliver(message):
+    """The receive event of the Lamport clock."""
+    global lamport
+    lamport = max(lamport, message["lamport"]) + 1
+    log.append(message)
+
+
+#HTTP API
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 10
+
     def reply(self, status, body):
         data = json.dumps(body).encode()
         self.send_response(status)
@@ -19,19 +110,41 @@ class Handler(BaseHTTPRequestHandler):
     def body(self):
         return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
 
+    def route(self):
+        """/log -> ("log", "")"""
+        name, _, argument = urlsplit(self.path).path.lstrip("/").partition("/")
+        return name, unquote(argument)
+
     def do_GET(self):
-        if self.path == "/health":
+        name, argument = self.route()
+        if name == "health":
             return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
+        if name == "log":
+            with lock:
+                messages = list(log)
+            return self.reply(200, {"messages": messages})
+        self.reply(404, {"error": "not found"})
 
     def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
-
-    def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        name, _ = self.route()
+        body = self.body()
+        if name == "say":
+            return self.reply(200, say(body["text"]))
+        if name == "internal":
+            receive(body["from"], body["messages"])
+            return self.reply(200, {})
+        self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
         pass
 
 
-ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128
+
+
+if __name__ == "__main__":
+    for p in PEERS:
+        threading.Thread(target=sender, args=(p,), daemon=True).start()
+    Server(("0.0.0.0", 8000), Handler).serve_forever()
