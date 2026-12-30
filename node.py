@@ -62,7 +62,7 @@ def receive(peer, messages):
     handlers = {"chat": on_chat, "kv": on_kv, "money": on_money, "marker": on_marker}
     with lock:
         for m in messages:
-            if m["seq"] == last_seq[peer] + 1:  # smaller: a duplicate, already processed
+            if m["seq"] == last_seq[peer] + 1:
                 last_seq[peer] = m["seq"]
                 handlers[m["type"]](peer, m)
 
@@ -237,6 +237,8 @@ class Handler(BaseHTTPRequestHandler):
         name, _ = self.route()
         body = self.body()
         if name == "say":
+            if "text" not in body:
+                return self.reply(400, {"error": "need 'text'"})
             return self.reply(200, say(body["text"]))
         if name == "internal":
             receive(body["from"], body["messages"])
@@ -256,6 +258,8 @@ class Handler(BaseHTTPRequestHandler):
         name, key = self.route()
         body = self.body()
         if name == "kv" and key:
+            if "value" not in body:
+                return self.reply(400, {"error": "need 'value'"})
             return self.reply(200, put(key, body["value"], body.get("context") or {}))
         self.reply(404, {"error": "not found"})
 
