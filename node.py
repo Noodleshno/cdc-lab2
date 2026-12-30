@@ -58,7 +58,7 @@ def post(address, body):
 
 
 def receive(peer, messages):
-    handlers = {"chat": on_chat}
+    handlers = {"chat": on_chat, "kv": on_kv}
     with lock:
         for m in messages:
             if m["seq"] == last_seq[peer] + 1:
@@ -115,6 +115,37 @@ def deliver(message):
     show(message)
 
 
+#part 4: replicated store
+
+store = {}
+writes = {}
+
+
+def covers(x, y):
+    return all(x.get(node, 0) >= count for node, count in y.items())
+
+
+def put(key, value, context):
+    with lock:
+        counter = max(writes.get(key, 0), context.get(NODE_ID, 0)) + 1
+        writes[key] = counter
+        version = {"value": value, "vc": {**context, NODE_ID: counter}}
+        add_version(key, version)
+        broadcast({"type": "kv", "key": key, "version": version})
+        return version
+
+
+def add_version(key, new):
+    versions = store.get(key, [])
+    if any(covers(old["vc"], new["vc"]) for old in versions):
+        return
+    store[key] = [old for old in versions if not covers(new["vc"], old["vc"])] + [new]
+
+
+def on_kv(peer, m):
+    add_version(m["key"], m["version"])
+
+
 #HTTP API
 
 class Handler(BaseHTTPRequestHandler):
@@ -143,6 +174,10 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 messages = list(log)
             return self.reply(200, {"messages": messages})
+        if name == "kv" and argument:
+            with lock:
+                versions = list(store.get(argument, []))
+            return self.reply(200, {"versions": versions})
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -153,6 +188,13 @@ class Handler(BaseHTTPRequestHandler):
         if name == "internal":
             receive(body["from"], body["messages"])
             return self.reply(200, {})
+        self.reply(404, {"error": "not found"})
+
+    def do_PUT(self):
+        name, key = self.route()
+        body = self.body()
+        if name == "kv" and key:
+            return self.reply(200, put(key, body["value"], body.get("context") or {}))
         self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
