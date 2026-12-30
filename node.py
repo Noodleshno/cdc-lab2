@@ -3,6 +3,7 @@ import json
 import os
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
@@ -58,10 +59,10 @@ def post(address, body):
 
 
 def receive(peer, messages):
-    handlers = {"chat": on_chat, "kv": on_kv}
+    handlers = {"chat": on_chat, "kv": on_kv, "money": on_money, "marker": on_marker}
     with lock:
         for m in messages:
-            if m["seq"] == last_seq[peer] + 1:
+            if m["seq"] == last_seq[peer] + 1:  # smaller: a duplicate, already processed
                 last_seq[peer] = m["seq"]
                 handlers[m["type"]](peer, m)
 
@@ -146,6 +147,47 @@ def on_kv(peer, m):
     add_version(m["key"], m["version"])
 
 
+#part 6: bank account and Chandy-Lamport snapshot
+
+balance = 1000
+snapshots = {}
+
+def transfer(to, amount):
+    global balance
+    with lock:
+        if amount > balance:
+            return False
+        balance -= amount
+        send(to, {"type": "money", "amount": amount})
+        return True
+
+
+def on_money(peer, m):
+    global balance
+    balance += m["amount"]
+    for s in snapshots.values():
+        if peer in s["open"]:
+            s["in_flight"][peer].append(m["amount"])
+
+
+def record(sid):
+    snapshots[sid] = {"balance": balance, "in_flight": {p: [] for p in PEERS}, "open": set(PEERS)}
+    broadcast({"type": "marker", "id": sid})
+
+
+def start_snapshot():
+    sid = uuid.uuid4().hex
+    with lock:
+        record(sid)
+    return sid
+
+
+def on_marker(peer, m):
+    if m["id"] not in snapshots:
+        record(m["id"])
+    snapshots[m["id"]]["open"].discard(peer)
+
+
 #HTTP API
 
 class Handler(BaseHTTPRequestHandler):
@@ -178,6 +220,17 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 versions = list(store.get(argument, []))
             return self.reply(200, {"versions": versions})
+        if name == "balance":
+            with lock:
+                current = balance
+            return self.reply(200, {"balance": current})
+        if name == "snapshot":
+            with lock:
+                s = snapshots.get(argument)
+                answer = s and {"done": not s["open"], "balance": s["balance"],
+                                "in_flight": {p: list(x) for p, x in s["in_flight"].items()}}
+            if answer:
+                return self.reply(200, answer)
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -188,6 +241,15 @@ class Handler(BaseHTTPRequestHandler):
         if name == "internal":
             receive(body["from"], body["messages"])
             return self.reply(200, {})
+        if name == "transfer":
+            to, amount = body.get("to"), body.get("amount")
+            if to not in PEERS or type(amount) is not int or amount <= 0:
+                return self.reply(400, {"error": "need another node in 'to' and a positive integer 'amount'"})
+            if not transfer(to, amount):
+                return self.reply(409, {"error": "not enough money"})
+            return self.reply(200, {"ok": True})
+        if name == "snapshot":
+            return self.reply(200, {"id": start_snapshot()})
         self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
