@@ -66,11 +66,18 @@ def receive(peer, messages):
                 handlers[m["type"]](peer, m)
 
 
-#parts 1-2: chat
+#parts 1-3: chat
 
 log = []
+waiting = []
 lamport = 0
 vc = {}
+shown = {}
+
+
+def show(message):
+    log.append(message)
+    shown[message["from"]] = shown.get(message["from"], 0) + 1
 
 
 def say(text):
@@ -79,13 +86,24 @@ def say(text):
         lamport += 1
         vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
         message = {"text": text, "from": NODE_ID, "lamport": lamport, "vc": dict(vc)}
-        log.append(message)
-        broadcast({"type": "chat", "message": message})
+        seen = dict(shown)
+        show(message)
+        broadcast({"type": "chat", "message": message, "seen": seen})
         return message
 
 
 def on_chat(peer, m):
-    deliver(m["message"])
+    waiting.append(m)
+    while True:
+        ready = next((w for w in waiting if is_ready(w)), None)
+        if ready is None:
+            return
+        waiting.remove(ready)
+        deliver(ready["message"])
+
+
+def is_ready(m):
+    return all(shown.get(node, 0) >= count for node, count in m["seen"].items())
 
 
 def deliver(message):
@@ -94,7 +112,7 @@ def deliver(message):
     for node, count in message["vc"].items():
         vc[node] = max(vc.get(node, 0), count)
     vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
-    log.append(message)
+    show(message)
 
 
 #HTTP API
