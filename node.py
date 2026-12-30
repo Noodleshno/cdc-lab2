@@ -22,7 +22,6 @@ wake = {p: threading.Condition(lock) for p in PEERS}
 next_seq = {p: 1 for p in PEERS}
 last_seq = {p: 0 for p in PEERS}
 
-
 def broadcast(message):
     for peer in PEERS:
         send(peer, message)
@@ -67,17 +66,19 @@ def receive(peer, messages):
                 handlers[m["type"]](peer, m)
 
 
-#part 1: chat
+#parts 1-2: chat
 
 log = []
 lamport = 0
+vc = {}
 
 
 def say(text):
     global lamport
     with lock:
         lamport += 1
-        message = {"text": text, "from": NODE_ID, "lamport": lamport}
+        vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
+        message = {"text": text, "from": NODE_ID, "lamport": lamport, "vc": dict(vc)}
         log.append(message)
         broadcast({"type": "chat", "message": message})
         return message
@@ -88,9 +89,11 @@ def on_chat(peer, m):
 
 
 def deliver(message):
-    """The receive event of the Lamport clock."""
     global lamport
     lamport = max(lamport, message["lamport"]) + 1
+    for node, count in message["vc"].items():
+        vc[node] = max(vc.get(node, 0), count)
+    vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
     log.append(message)
 
 
@@ -111,7 +114,6 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
 
     def route(self):
-        """/log -> ("log", "")"""
         name, _, argument = urlsplit(self.path).path.lstrip("/").partition("/")
         return name, unquote(argument)
 
